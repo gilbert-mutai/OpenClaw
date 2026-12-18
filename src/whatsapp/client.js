@@ -39,6 +39,53 @@ const selectBestSenderJid = (message) => {
   );
 };
 
+// Follow-ups that fail to reach an existing ERPNext ticket (comment/reopen
+// errors). Rather than a note on every Mattermost alert, post one warning
+// when these start and one summary listing them when ERPNext works again.
+// (Failed *new* tickets are queued and flagged on their own alert instead.)
+// Module-level so it survives WhatsApp socket reconnects.
+const MAX_TRACKED_FAILURES = 30;
+const erpnextHealth = { degraded: false, since: null, failures: [] };
+
+const trackErpnextHealth = async ({ notifier, ticketResult, senderName, text }) => {
+  if (ticketResult?.duplicate || ticketResult?.skipped || ticketResult?.queued) return;
+  const instanceName = process.env.WHATSAPP_INSTANCE_NAME || "OpenClaw";
+
+  try {
+    if (!ticketResult) {
+      erpnextHealth.failures.push({
+        at: new Date().toISOString().slice(11, 16),
+        who: senderName || "Unknown",
+        text: String(text || "").slice(0, 100),
+      });
+      if (erpnextHealth.failures.length > MAX_TRACKED_FAILURES) erpnextHealth.failures.shift();
+
+      if (!erpnextHealth.degraded) {
+        erpnextHealth.degraded = true;
+        erpnextHealth.since = new Date().toISOString().slice(0, 16).replace("T", " ");
+        await notifier.send(
+          `**ERPNext problem (${instanceName}):** follow-up messages can't be added to their existing tickets. ` +
+          `No further warnings will be posted; when ERPNext works again, a list of the affected messages follows so they can be added manually.`
+        );
+      }
+      return;
+    }
+
+    if (erpnextHealth.degraded) {
+      const lines = erpnextHealth.failures.map((f) => `- ${f.at} UTC ${f.who}: "${f.text}"`);
+      await notifier.send(
+        `**ERPNext working again (${instanceName}).** These follow-ups since ${erpnextHealth.since} UTC ` +
+        `were not saved to their tickets; please add them manually (last ${erpnextHealth.failures.length} shown):\n${lines.join("\n")}`
+      );
+      erpnextHealth.degraded = false;
+      erpnextHealth.since = null;
+      erpnextHealth.failures = [];
+    }
+  } catch (error) {
+    console.warn("ERPNext health notify failed", error?.message);
+  }
+};
+
 const startWhatsAppClient = async ({
   sessionDir,
   ackFallbackName,
@@ -176,10 +223,12 @@ const startWhatsAppClient = async ({
         }
         if (ticketResult?.queued) {
           escalationText += "\n\n_ERPNext ticket creation failed. It will be retried automatically, and the ticket number posted here once created._";
-        } else if (ticketService && !ticketResult) {
-          escalationText += "\n\n_ERPNext could not be updated for this message. Please check it manually._";
         }
         await notifier.send(escalationText);
+      }
+
+      if (notifier && ticketService) {
+        await trackErpnextHealth({ notifier, ticketResult, senderName, text });
       }
     }
   });

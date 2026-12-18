@@ -215,17 +215,46 @@ const createERPNextClient = ({
     return reopened;
   };
 
+  const postGenericComment = (ticketId, content) =>
+    requestWithRetry(() =>
+      http.post("/api/resource/Comment", {
+        comment_type: "Comment",
+        reference_doctype: doctype,
+        reference_name: ticketId,
+        content,
+      })
+    );
+
   const appendComment = async ({ ticketId, content }) => {
     if (!canSend || !ticketId) return null;
+    const text = sanitizeText(content);
 
-    const payload = {
-      comment_type: "Comment",
-      reference_doctype: doctype,
-      reference_name: ticketId,
-      content: sanitizeText(content),
-    };
+    // Helpdesk shows agent comments from its own "HD Ticket Comment" doctype,
+    // not the generic Comment doctype, so post there for HD Tickets. Fall back
+    // to Comment only if ERPNext rejects the payload itself (4xx), not on
+    // outages, which the generic endpoint would hit too.
+    if (doctype === "HD Ticket") {
+      try {
+        await requestWithRetry(() =>
+          http.post(`/api/resource/${encodeURIComponent("HD Ticket Comment")}`, {
+            reference_ticket: ticketId,
+            content: text,
+          })
+        );
+        return true;
+      } catch (error) {
+        const status = error?.response?.status;
+        const rejected = status >= 400 && status < 500 && status !== 408 && status !== 429;
+        if (!rejected) throw error;
+        console.warn("HD Ticket Comment rejected, falling back to Comment", {
+          ticketId,
+          status,
+          excType: error?.response?.data?.exc_type || null,
+        });
+      }
+    }
 
-    await requestWithRetry(() => http.post("/api/resource/Comment", payload));
+    await postGenericComment(ticketId, text);
     return true;
   };
 

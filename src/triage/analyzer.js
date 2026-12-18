@@ -114,9 +114,26 @@ const injectTicketId = (text, ticketId) => {
     result = result.replace(/\b(ANG|ISS)-\d{4,}/gi, ticketId);
     return result.trim();
   }
-  // No ticket ID: strip the placeholder reference cleanly
-  return text.replace(/\s*Ticket:\s*TICKET_ID\.?/gi, "").trim();
+  return stripTicketPlaceholder(text);
 };
+
+// No ticket ID (e.g. ERPNext down): remove the TICKET_ID placeholder however
+// the LLM phrased it ("Ticket ID: TICKET_ID", "**Ticket ID:** TICKET_ID |",
+// "- ticket TICKET_ID.") and tidy the punctuation left behind.
+const stripTicketPlaceholder = (text) =>
+  text
+    // label + placeholder at the end of a clause
+    .replace(/[\s,;|–-]*\(?(?:\*\*)?(?:ticket(?:\s*(?:id|no\.?|number|#))?\s*[:#]?\s*)?(?:\*\*)?\s*\**TICKET_ID\**\)?(?=\s*(?:[.,;|–!?-]|$))/gi, "")
+    // any other placeholder mid-sentence: drop just the token
+    .replace(/\s*\**TICKET_ID\**/gi, "")
+    .replace(/([.!?])\s*[|,;–-]\s*/g, "$1 ")
+    .replace(/^\s*[|,;–-]\s*/gm, "")
+    .replace(/\s*[|,;–-]\s*(?=[.!?]|$)/g, "")
+    .replace(/\s+([.,!?])/g, "$1")
+    .replace(/([.!?])[.,]+/g, "$1")
+    .replace(/[ \t]{2,}/g, " ")
+    .trim()
+    .replace(/([^.!?])$/, "$1.");
 
 const buildDynamicAck = ({ senderName, priority, ticketId }) => {
   const name = senderName || "there";

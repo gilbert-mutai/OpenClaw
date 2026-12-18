@@ -35,6 +35,26 @@ const createTicketStore = async ({ dbPath }) => {
       text TEXT NOT NULL,
       received_at TEXT NOT NULL
     );
+
+    -- Tickets ERPNext refused (outage, 5xx, timeout). Retried in the
+    -- background so a client's message is never silently dropped.
+    -- doctype keeps instances that share a DB file from retrying each
+    -- other's tickets against the wrong doctype.
+    CREATE TABLE IF NOT EXISTS pending_tickets (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      doctype TEXT NOT NULL,
+      phone TEXT NOT NULL,
+      message_id TEXT NOT NULL,
+      sender_name TEXT,
+      subject TEXT NOT NULL,
+      description TEXT NOT NULL,
+      priority TEXT,
+      status TEXT NOT NULL DEFAULT 'pending',
+      attempts INTEGER NOT NULL DEFAULT 0,
+      last_error TEXT,
+      created_at TEXT NOT NULL,
+      next_attempt_at TEXT NOT NULL
+    );
   `);
 
   // Backward-compatible migrations
@@ -122,6 +142,70 @@ const createTicketStore = async ({ dbPath }) => {
     return rows.reverse();
   };
 
+  const addPendingTicket = async ({
+    doctype,
+    phone,
+    messageId,
+    senderName,
+    subject,
+    description,
+    priority,
+    lastError,
+    createdAt,
+    nextAttemptAt,
+  }) => {
+    await db.run(
+      `INSERT INTO pending_tickets (
+        doctype, phone, message_id, sender_name, subject, description, priority,
+        status, attempts, last_error, created_at, next_attempt_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?)`,
+      [doctype, phone, messageId, senderName || null, subject, description, priority || null,
+        lastError || null, createdAt, nextAttemptAt]
+    );
+  };
+
+  const getPendingTicketForPhone = async ({ doctype, phone }) => {
+    return db.get(
+      `SELECT * FROM pending_tickets
+       WHERE doctype = ? AND phone = ? AND status = 'pending'
+       ORDER BY id DESC LIMIT 1`,
+      [doctype, phone]
+    );
+  };
+
+  const getPendingTicketById = async (id) => {
+    return db.get(`SELECT * FROM pending_tickets WHERE id = ?`, [id]);
+  };
+
+  const updatePendingTicketContent = async ({ id, subject, description, priority }) => {
+    await db.run(
+      `UPDATE pending_tickets SET subject = ?, description = ?, priority = ? WHERE id = ?`,
+      [subject, description, priority || null, id]
+    );
+  };
+
+  const getDuePendingTickets = async ({ doctype, nowIso, limit = 20 }) => {
+    return db.all(
+      `SELECT * FROM pending_tickets
+       WHERE doctype = ? AND status = 'pending' AND next_attempt_at <= ?
+       ORDER BY id ASC LIMIT ?`,
+      [doctype, nowIso, Number(limit)]
+    );
+  };
+
+  const recordPendingAttempt = async ({ id, attempts, lastError, nextAttemptAt, status }) => {
+    await db.run(
+      `UPDATE pending_tickets
+       SET attempts = ?, last_error = ?, next_attempt_at = ?, status = ?
+       WHERE id = ?`,
+      [attempts, lastError || null, nextAttemptAt, status, id]
+    );
+  };
+
+  const deletePendingTicket = async (id) => {
+    await db.run(`DELETE FROM pending_tickets WHERE id = ?`, [id]);
+  };
+
   return {
     hasProcessedMessage,
     markProcessedMessage,
@@ -130,6 +214,13 @@ const createTicketStore = async ({ dbPath }) => {
     upsertSession,
     appendClientMessage,
     getRecentMessages,
+    addPendingTicket,
+    getPendingTicketForPhone,
+    getPendingTicketById,
+    updatePendingTicketContent,
+    getDuePendingTickets,
+    recordPendingAttempt,
+    deletePendingTicket,
   };
 };
 

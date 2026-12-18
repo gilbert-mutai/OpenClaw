@@ -174,6 +174,11 @@ const startWhatsAppClient = async ({
         if (!escalationText) {
           escalationText = buildEscalationMessage({ senderName, text, remoteJid, ticketResult, triage });
         }
+        if (ticketResult?.queued) {
+          escalationText += "\n\n_ERPNext ticket creation failed. It will be retried automatically, and the ticket number posted here once created._";
+        } else if (ticketService && !ticketResult) {
+          escalationText += "\n\n_ERPNext could not be updated for this message. Please check it manually._";
+        }
         await notifier.send(escalationText);
       }
     }

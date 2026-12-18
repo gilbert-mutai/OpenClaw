@@ -45,7 +45,11 @@ const erpnext = createERPNextClient({
     store,
     erpnext,
     timeoutHours: Number(process.env.TICKET_SESSION_TIMEOUT_HOURS || 24),
+    notifier,
   });
+
+  // Retries tickets ERPNext refused earlier (outages, 5xx) until they go through.
+  ticketService.startRetryLoop();
 
   await startWhatsAppClient({
     sessionDir: process.env.WHATSAPP_SESSION_DIR || ".auth",

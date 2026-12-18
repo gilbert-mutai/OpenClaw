@@ -109,8 +109,102 @@ const llmCompareIssue = async ({ previousSummary, recentMessages, newMessage }) 
   }
 };
 
-const createTicketService = ({ store, erpnext, timeoutHours = 24 }) => {
+const addMinutes = (iso, minutes) =>
+  new Date(new Date(iso).getTime() + minutes * 60000).toISOString();
+
+const PRIORITY_RANK = { low: 0, medium: 1, high: 2 };
+
+const higherPriority = (a, b) => {
+  const ra = PRIORITY_RANK[String(a || "").toLowerCase()] ?? 1;
+  const rb = PRIORITY_RANK[String(b || "").toLowerCase()] ?? 1;
+  return rb > ra ? b : a;
+};
+
+const isGenericSubject = (subject) =>
+  !subject || String(subject).trim().toLowerCase() === "whatsapp support request";
+
+const describeError = (error) => {
+  const status = error?.response?.status;
+  const message = error?.response?.data?.message;
+  if (status) return `HTTP ${status}${message ? ` (${String(message).slice(0, 120)})` : ""}`;
+  return error?.message || "unknown error";
+};
+
+// A 4xx other than timeout/rate-limit means ERPNext rejected the ticket
+// itself (validation, permissions): retrying the same payload won't help.
+const isPermanentError = (error) => {
+  const status = error?.response?.status;
+  return Boolean(status) && status >= 400 && status < 500 && status !== 408 && status !== 429;
+};
+
+const createTicketService = ({ store, erpnext, timeoutHours = 24, notifier = null }) => {
   const newTicketCooldownMinutes = Number(process.env.NEW_TICKET_COOLDOWN_MINUTES || 15);
+  const retryMinutes = Math.max(1, Number(process.env.PENDING_TICKET_RETRY_MINUTES || 5));
+  const maxRetryGapMinutes = 60;
+
+  const notify = async (text) => {
+    if (!notifier) return;
+    try {
+      await notifier.send(text);
+    } catch (error) {
+      console.warn("Mattermost notify failed", error?.message);
+    }
+  };
+
+  // Creates the ticket in ERPNext, or queues it for retry if ERPNext fails.
+  // While a sender has a queued ticket, their new messages are folded into it
+  // instead of queuing one ticket per message.
+  const createOrQueueTicket = async ({
+    messageId,
+    phone,
+    senderName,
+    text,
+    nowIso,
+    subject,
+    description,
+    priority,
+  }) => {
+    const doctype = erpnext.doctype;
+    const pending = await store.getPendingTicketForPhone({ doctype, phone });
+
+    if (pending) {
+      await store.updatePendingTicketContent({
+        id: pending.id,
+        subject: isGenericSubject(pending.subject) && !isGenericSubject(subject) ? subject : pending.subject,
+        description: `${pending.description}\n\nFollow-up message: ${text}\nReceived At: ${nowIso}`,
+        priority: higherPriority(pending.priority, priority),
+      });
+      console.warn("Message added to queued ERPNext ticket", { pendingId: pending.id, phone });
+      return { ticketId: null, queued: true, addedToQueue: true };
+    }
+
+    try {
+      const ticketId = await erpnext.createTicket({
+        subject,
+        description,
+        priority,
+        clientPhone: phone,
+        clientName: senderName,
+        sourceMessageId: messageId,
+      });
+      return { ticketId, queued: false, addedToQueue: false };
+    } catch (error) {
+      await store.addPendingTicket({
+        doctype,
+        phone,
+        messageId,
+        senderName,
+        subject,
+        description,
+        priority,
+        lastError: describeError(error),
+        createdAt: nowIso,
+        nextAttemptAt: addMinutes(new Date().toISOString(), retryMinutes),
+      });
+      console.warn("ERPNext ticket queued for retry", { phone, subject, error: describeError(error) });
+      return { ticketId: null, queued: true, addedToQueue: false };
+    }
+  };
 
   const isExpired = (lastActivityAt, nowIso) => {
     if (!lastActivityAt) return true;
@@ -158,17 +252,26 @@ const createTicketService = ({ store, erpnext, timeoutHours = 24 }) => {
 
     const canStartFresh = !session?.open_ticket_id || isExpired(session.last_activity_at, nowIso);
 
-    if (canStartFresh) {
-      ticketId = await erpnext.createTicket({
+    const createTicket = async (createdAction) => {
+      const outcome = await createOrQueueTicket({
+        messageId,
+        phone,
+        senderName,
+        text,
+        nowIso,
         subject: ticketSubject,
         description: createDescription(),
         priority,
-        clientPhone: phone,
-        clientName: senderName,
-        sourceMessageId: messageId,
       });
-      action = "created";
-      shouldAck = true;
+      ticketId = outcome.ticketId;
+      action = outcome.queued ? "queued" : createdAction;
+      // Acknowledge the client once per issue, not again for each message
+      // folded into an already-queued ticket.
+      shouldAck = !outcome.addedToQueue;
+    };
+
+    if (canStartFresh) {
+      await createTicket("created");
     } else {
       const followup = isFollowupIntent(text);
       const closing = !followup && isClosingIntent(text);
@@ -226,16 +329,7 @@ const createTicketService = ({ store, erpnext, timeoutHours = 24 }) => {
             });
             action = "appended_cooldown";
           } else {
-            ticketId = await erpnext.createTicket({
-              subject: ticketSubject,
-              description: createDescription(),
-              priority,
-              clientPhone: phone,
-              clientName: senderName,
-              sourceMessageId: messageId,
-            });
-            action = "created_new_issue";
-            shouldAck = true;
+            await createTicket("created_new_issue");
           }
         }
       }
@@ -252,10 +346,105 @@ const createTicketService = ({ store, erpnext, timeoutHours = 24 }) => {
       lastTicketCreatedAt: action.startsWith("created") ? nowIso : null,
     });
 
-    return { action, ticketId, shouldAck };
+    return { action, ticketId, shouldAck, queued: action === "queued" };
   };
 
-  return { handleInbound };
+  const retryPendingTicket = async (pendingId) => {
+    const item = await store.getPendingTicketById(pendingId);
+    if (!item || item.status !== "pending") return;
+    const who = item.sender_name || item.phone;
+    const nowIso = new Date().toISOString();
+
+    try {
+      const ticketId = await erpnext.createTicket({
+        subject: item.subject,
+        description: item.description,
+        priority: item.priority,
+        clientPhone: item.phone,
+        clientName: item.sender_name,
+        sourceMessageId: item.message_id,
+      });
+      await store.deletePendingTicket(item.id);
+
+      // The session was left without an open ticket while this was queued;
+      // point it at the new ticket so follow-ups land on it.
+      const session = await store.getSession(item.phone);
+      if (session && !session.open_ticket_id) {
+        await store.upsertSession({
+          phone: item.phone,
+          openTicketId: ticketId,
+          lastIssueSummary: session.last_issue_summary,
+          lastActivityAt: session.last_activity_at,
+          sessionStatus: session.session_status,
+          lastTicketCreatedAt: nowIso,
+        });
+      }
+
+      console.log("Queued ERPNext ticket created", { pendingId: item.id, ticketId, attempts: item.attempts + 1 });
+      await notify(
+        `Queued WhatsApp ticket now created in ERPNext: **${ticketId || "(no ID returned)"}** for ${who}.\nSubject: ${item.subject}`
+      );
+    } catch (error) {
+      const attempts = item.attempts + 1;
+      const lastError = describeError(error);
+
+      if (isPermanentError(error)) {
+        await store.recordPendingAttempt({
+          id: item.id,
+          attempts,
+          lastError,
+          nextAttemptAt: item.next_attempt_at,
+          status: "failed",
+        });
+        console.error("Queued ERPNext ticket rejected, giving up", { pendingId: item.id, error: lastError });
+        await notify(
+          `ERPNext rejected a queued WhatsApp ticket for ${who} (${lastError}). **Please raise it manually.**\nSubject: ${item.subject}\n\n${item.description}`
+        );
+        return;
+      }
+
+      const gap = Math.min(retryMinutes * 2 ** Math.min(attempts - 1, 6), maxRetryGapMinutes);
+      await store.recordPendingAttempt({
+        id: item.id,
+        attempts,
+        lastError,
+        nextAttemptAt: addMinutes(nowIso, gap),
+        status: "pending",
+      });
+      console.warn("Queued ERPNext ticket retry failed", { pendingId: item.id, attempts, nextInMinutes: gap, error: lastError });
+    }
+  };
+
+  const retryPendingTickets = async () => {
+    const due = await store.getDuePendingTickets({
+      doctype: erpnext.doctype,
+      nowIso: new Date().toISOString(),
+    });
+    for (const item of due) {
+      // Same per-phone lock as inbound messages, so a retry and a new message
+      // from that sender can't both create a ticket.
+      await runExclusive(item.phone, () => retryPendingTicket(item.id));
+    }
+  };
+
+  const startRetryLoop = ({ intervalMs = 60000 } = {}) => {
+    if (!erpnext?.isEnabled) return null;
+    let running = false;
+    const tick = async () => {
+      if (running) return;
+      running = true;
+      try {
+        await retryPendingTickets();
+      } catch (error) {
+        console.error("Pending ticket retry loop failed", error?.message);
+      } finally {
+        running = false;
+      }
+    };
+    return setInterval(tick, intervalMs);
+  };
+
+  return { handleInbound, retryPendingTickets, startRetryLoop };
 };
 
 module.exports = { createTicketService };
